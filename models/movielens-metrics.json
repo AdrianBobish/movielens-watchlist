@@ -1,0 +1,48 @@
+{
+  "classification": {
+    "pair_count": 200045,
+    "positive_rate": 0.5611937314104326,
+    "accuracy": 0.6936839211177485,
+    "majority_accuracy": 0.5611937314104326,
+    "recall": 0.7794484429558897,
+    "false_alarm": 0.41600118476663517,
+    "log_loss": 0.5844596921857167
+  },
+  "top3": {
+    "all": {
+      "users": 1762,
+      "recall_at_3": 0.015943219181198266,
+      "ndcg_at_3": 0.2601132927669461,
+      "hit_at_3": 0.48637911464245176
+    },
+    "F": {
+      "users": 473,
+      "recall_at_3": 0.014235436746128172,
+      "ndcg_at_3": 0.23565219941247584,
+      "hit_at_3": 0.4503171247357294
+    },
+    "M": {
+      "users": 1289,
+      "recall_at_3": 0.01656989186683686,
+      "ndcg_at_3": 0.26908931848972645,
+      "hit_at_3": 0.49961210240496506
+    }
+  },
+  "popularity_top3": {
+    "users": 1762,
+    "recall_at_3": 0.020431687660599277,
+    "ndcg_at_3": 0.31608183543861507,
+    "hit_at_3": 0.5533484676503972
+  },
+  "cold_users": 640,
+  "active_candidate_recall_at_200": 0.3608613884061077,
+  "catalog_coverage_count": 36,
+  "tail_slot_fraction": 0.0,
+  "model_version": "6fec31343e46",
+  "movies": 3883,
+  "anchor_n": 650135,
+  "fit_n": 150029,
+  "test_n": 200045,
+  "anchor_end": 974754034,
+  "test_start": 975768738
+}
