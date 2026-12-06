@@ -38,11 +38,18 @@
   "active_candidate_recall_at_200": 0.3608613884061077,
   "catalog_coverage_count": 36,
   "tail_slot_fraction": 0.0,
-  "model_version": "6fec31343e46",
+  "rank_latency_p95_ms": 0.3018339495611144,
+  "model_version": "82d9343a9527",
   "movies": 3883,
   "anchor_n": 650135,
   "fit_n": 150029,
   "test_n": 200045,
   "anchor_end": 974754034,
-  "test_start": 975768738
+  "test_start": 975768738,
+  "quality_checks": {
+    "accuracy": true,
+    "rank_latency": true,
+    "fairness": true
+  },
+  "promoted": true
 }

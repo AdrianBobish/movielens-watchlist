@@ -1,8 +1,10 @@
 FROM python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn==23.0.0
+RUN pip install --no-cache-dir -r requirements.txt
 COPY watchlist ./watchlist
+COPY streamlit_app.py .
+COPY .streamlit ./.streamlit
 ENV PYTHONUNBUFFERED=1
 EXPOSE 8000
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--error-logfile", "-", "--log-level", "info", "watchlist.web:create_app()"]
+CMD ["python", "-m", "streamlit", "run", "streamlit_app.py", "--server.address", "0.0.0.0", "--server.port", "8000", "--server.headless", "true"]

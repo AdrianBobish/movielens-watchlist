@@ -1,0 +1,32 @@
+<form id="watchlist-__AUTH_MODE__" method="post"></form>
+<script>
+(() => {
+    const form = document.getElementById("watchlist-__AUTH_MODE__");
+    const block = form?.closest('[data-testid="stForm"]');
+    if (!block) return;
+
+    form.addEventListener("submit", event => event.preventDefault());
+
+    function associateControls() {
+        const username = block.querySelector('input[autocomplete="username"]');
+        const password = block.querySelector('input[autocomplete$="-password"]');
+        const submit = block.querySelector('[data-testid="stFormSubmitButton"] button');
+        if (!username || !password || !submit) return false;
+
+        username.name = "username";
+        password.name = "password";
+        for (const control of [username, password, submit]) {
+            control.setAttribute("form", form.id);
+        }
+        submit.type = "submit";
+        return true;
+    }
+
+    if (!associateControls()) {
+        const observer = new MutationObserver(() => {
+            if (!form.isConnected || associateControls()) observer.disconnect();
+        });
+        observer.observe(block, { childList: true, subtree: true });
+    }
+})();
+</script>

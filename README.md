@@ -1,32 +1,34 @@
 # Watchlist
 
-Watchlist is a course prototype for finding films in MovieLens 1M. Sign in to save favourite genres and ratings. The app starts with popular or genre-based picks, then uses a logistic regression scorer to rank unseen titles retrieved from a cluster of viewers with similar rating profiles.
+Watchlist is a Streamlit app for finding films in MovieLens 1M. Browse the catalogue as a guest, or sign in to save favourite genres and film ratings. The app starts with popular or genre-based picks. Once you rate a film, it retrieves candidates from a cluster of similar viewers and ranks unseen titles with logistic regression.
 
 ## Run locally
 
-Requires Python 3.9–3.12. Download and extract [MovieLens 1M](https://grouplens.org/datasets/movielens/1m/) so the three `.dat` files are under `data/ml-1m/`. You can also pass an existing extracted folder to the training command.
+Use Python 3.11 or 3.12. Download and extract [MovieLens 1M](https://grouplens.org/datasets/movielens/1m/) under `data/ml-1m/`, or pass the path to an existing extracted folder. Training is only needed when the local registry has no active release or you want to rebuild it.
 
 ```sh
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m watchlist.train --data data/ml-1m
 python -m watchlist.web
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Use `--port` to change the local port. Create an account, choose genres or skip onboarding, search the catalogue, and save a rating on a 1–5 scale. Edit or remove ratings under **Your ratings**. Rated films are treated as watched and removed from subsequent picks. **Preferences** also offers an optional discovery pick. The demo uses a deterministic exploration rule on roughly one fifth of eligible requests, with a seed stable for each account, rating count and UTC day.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Use `--port` to change the local port. Search by title, genre, or both. Sign in to rate films from one to five stars. Open the menu under your username to set preferences, revisit or edit films in **Your ratings**, or sign out. New accounts can skip preferences and start from popular picks. Your sign-in lasts for the Streamlit session. Saved ratings and preferences are available the next time you sign in.
 
-## Model and evaluation
+## Architecture and evaluation
 
-- `watchlist/train.py` builds a temporal reference window, fits on the next window, and replays the final window. Reference-window ratings produce movie statistics and 16 genre-affinity clusters. Six features enter an L2-regularised logistic regression; a rating of at least four stars is the positive label.
-- The app scores up to 200 cluster candidates for active users. Recent ratings receive more weight (180-day half-life). Onboarding genre preferences also have a small influence that decays as history grows.
-- Training creates a versioned release under `runtime/registry/` with model, catalogue, cluster snapshot and evaluation metrics. `models/` contains the fitted coefficients and aggregate measurements from the documented run. Rebuild the local catalogue and snapshot from a dataset copy to serve the application.
-- The documented run achieved 69.37% pair classification accuracy. Held-out top-three NDCG was 0.2601 for the app and 0.3161 for popularity. Ranking is evaluated on later observed positive ratings and is affected by missing exposure data and restricted retrieval.
-- MovieLens demographics are used only by the offline aggregate audit. The app does not collect them.
+The four layers are the Streamlit presentation, shared application services, offline training and online ranking, and SQLite plus the model registry. The optional JSON API uses the same service as Streamlit.
+
+The temporal reference window builds movie genre vectors, item statistics, and 16 user clusters. The middle window fits L2-regularised logistic regression. A rating of at least four stars is positive. The final window is held out for evaluation. At serving time the app ranks up to 200 unseen cluster candidates from the latest profile. Rating weights have a 180-day half-life, and favourite genres contribute less as the profile accumulates ratings.
+
+Discovery is opt-in. The app occasionally reserves the third slot for a film outside the cluster shortlist. It gives films with an extra genre priority when available and uses an epsilon-greedy rule to sample films or rank them by model score and observed ratings from prior discovery picks.
+
+The documented run achieved 69.37% classification accuracy. Held-out NDCG@3 was 0.2601 for Watchlist and 0.3161 for popularity. The replay uses later observed positive ratings and has no exposure logs. It evaluates default ranking with discovery disabled. MovieLens demographics are used only for the offline aggregate evaluation.
 
 ## Deployment and maintenance
 
-For a local container deployment, train first using the commands above, then run the following from the repository root.
+To run the Streamlit app in Docker, train first and run the following from the repository root.
 
 ```sh
 docker build -t watchlist .
@@ -34,17 +36,20 @@ docker run --rm -p 127.0.0.1:8000:8000 \
   -v "$PWD/runtime:/app/runtime" watchlist
 ```
 
-Use a writable persistent directory for SQLite. `WATCHLIST_DB` and `WATCHLIST_REGISTRY` override the paths. For an HTTPS deployment, set `WATCHLIST_SECURE_COOKIE=1` and use a TLS reverse proxy in front of the WSGI server. The sample container uses a single worker with four threads. Keep one persistent local SQLite volume for this setup.
+Use a writable persistent directory for SQLite and the model registry. `WATCHLIST_DB` and `WATCHLIST_REGISTRY` override their paths. Use a TLS reverse proxy with WebSocket support for a remote deployment. Check `/_stcore/health` for liveness. Watchlist logs the model version, recommendation path, cluster, genre diversity, and rank latency. Set `WATCHLIST_LOG_LEVEL=DEBUG` to include registry cache hits.
 
-Check `/health` for SQLite access and the active model version. Application logs report route, status and latency. Training creates a complete release before swapping the `active` pointer. Compare the new report with the current metrics and pick a version before restarting the server. For rollback, put the previous version ID back in `runtime/registry/active` and restart. Back up the database with SQLite’s backup API, or copy it while the server is stopped. User ratings update personal profiles immediately and stay separate from offline training.
+A MovieLens-only run promotes the release after checking that accuracy beats the majority class, rank p95 is at most 50 ms, and the historical F/M hit-rate gap is at most 10 percentage points with at least 20 users per cohort. These are engineering thresholds for this project. A passing release is written in full before the active pointer is swapped. Streamlit reloads the snapshot on the next request and retains its previous snapshot if the replacement cannot be loaded. A ranking output guard falls back to unseen popular movies if the ranker fails or the result is invalid.
+
+Run the training command as an offline job. When enough current ratings are available, supply `--feedback-db runtime/watchlist.sqlite3` to train and stage a feedback candidate using chronological local windows. Review the later local classification result and the historical compatibility replay before activating that candidate. `--stage-only` stages a MovieLens-only release. To activate an approved release or roll back, run `python -m watchlist.registry VERSION`. Back up SQLite using its backup API or while the server is stopped.
+
+## Development
 
 ```sh
 python -m unittest discover -s tests -v
-node --check watchlist/static/app.js
 ```
 
-CI runs the same checks on GitHub using a small synthetic fixture. Upload the contents of this directory to the GitHub repository you create. The ignore rules exclude the dataset, the local registry and the profile database.
+CI runs against synthetic fixtures. The versioned runtime, dataset, and profile database are excluded from Git. The repository includes the trained model coefficients and the aggregate evaluation.
 
 ## Data attribution
 
-F. Maxwell Harper and Joseph A. Konstan. 2015. *The MovieLens Datasets: History and Context*. ACM Transactions on Interactive Intelligent Systems 5(4), Article 19. [DOI](https://doi.org/10.1145/2827872). See GroupLens’s [dataset page](https://grouplens.org/datasets/movielens/1m/) and the README in the original archive for the research-use terms. Download the data from GroupLens separately.
+F. Maxwell Harper and Joseph A. Konstan. 2015. *The MovieLens Datasets: History and Context*. ACM Transactions on Interactive Intelligent Systems 5(4), Article 19. [DOI](https://doi.org/10.1145/2827872). See GroupLens’s [dataset page](https://grouplens.org/datasets/movielens/1m/) for the research-use terms.

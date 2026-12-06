@@ -31,6 +31,7 @@ class Pick:
     index: int
     probability: float | None
     reason: str
+    discovery: bool = False
 
 
 class Catalog:
@@ -67,7 +68,7 @@ class Catalog:
 class Recommender:
     def __init__(self, catalog, snapshot, model):
         self.catalog = catalog
-        self.vectors = catalog.vectors
+        self.vectors = snapshot.get("embeddings", catalog.vectors)
         self.model = model
         self.version = model["version"]
         self.centers = snapshot["centers"]
@@ -97,7 +98,17 @@ class Recommender:
         cluster = self.cluster(profile[0])
         return self._unseen(self.cluster_order[cluster], seen, CANDIDATES), cluster
 
-    def rank(self, history, genres, timestamp, explore_key=None):
+    def profile(self, history, genres, timestamp):
+        profile = self.catalog.profile(history, timestamp)
+        if genres:
+            affinity, count, mean = profile
+            preference = np.zeros_like(affinity)
+            strength = 0.5 * 5 / (5 + count)
+            preference[[self.catalog.genre_columns[g] for g in genres]] = strength / len(genres)
+            profile = affinity + preference, count, mean
+        return profile
+
+    def rank(self, history, genres, timestamp, explore_key=None, discovery_rewards=None):
         seen = {movie for movie, _, _ in history}
         if not history:
             columns = [self.catalog.genre_columns[g] for g in genres]
@@ -113,13 +124,7 @@ class Recommender:
                 picks.append(Pick(int(movie), None, reason))
             return picks, "genres" if columns else "popular"
 
-        profile = self.catalog.profile(history, timestamp)
-        if genres:
-            affinity, count, mean = profile
-            preference = np.zeros_like(affinity)
-            strength = 0.5 * 5 / (5 + count)
-            preference[[self.catalog.genre_columns[g] for g in genres]] = strength / len(genres)
-            profile = affinity + preference, count, mean
+        profile = self.profile(history, genres, timestamp)
         movies, cluster = self.candidate_pool(profile, seen)
         if not len(movies):
             return [], "personalised"
@@ -144,6 +149,18 @@ class Recommender:
                     novel = np.array([
                         bool(set(self.catalog.movies[i].genres) - first_genres) for i in outside
                     ])
-                    best = int(np.argmax(np.where(novel, outside_scores, -1) if novel.any() else outside_scores))
-                    selected[2] = Pick(int(outside[best]), float(outside_scores[best]), "Discovery outside your usual pool")
+                    arms = np.flatnonzero(novel) if novel.any() else np.arange(len(outside))
+                    rewards = discovery_rewards or {}
+                    if token < 5:
+                        draw = hashlib.sha256(f"{explore_key}:arm".encode()).digest()
+                        best = arms[int.from_bytes(draw[:4], "big") % len(arms)]
+                    else:
+                        estimated = outside_scores.copy()
+                        for i in arms:
+                            movie_id = self.catalog.movies[outside[i]].id
+                            if movie_id in rewards:
+                                estimated[i] = (estimated[i] + rewards[movie_id]) / 2
+                        best = arms[np.argmax(estimated[arms])]
+                    selected[2] = Pick(int(outside[best]), float(outside_scores[best]),
+                                       "Discovery outside your usual pool", discovery=True)
         return selected, "personalised"

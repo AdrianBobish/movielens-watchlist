@@ -31,6 +31,21 @@ CREATE TABLE IF NOT EXISTS session (
     account_id INTEGER NOT NULL REFERENCES account(id),
     expires INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS catalogue (
+    version TEXT NOT NULL,
+    movie_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    search_title TEXT NOT NULL,
+    genres TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (version, movie_id)
+);
+CREATE INDEX IF NOT EXISTS catalogue_order ON catalogue(version, sort_order);
+CREATE TABLE IF NOT EXISTS discovery_pick (
+    account_id INTEGER NOT NULL REFERENCES account(id),
+    movie_id INTEGER NOT NULL,
+    PRIMARY KEY (account_id, movie_id)
+);
 """
 
 
@@ -120,3 +135,39 @@ class Store:
     def unrate(self, user_id, movie):
         with self.connect() as db:
             db.execute("DELETE FROM rating WHERE account_id=? AND movie_id=?", (user_id, movie))
+
+
+    def install_catalog(self, version, movies, order):
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM catalogue WHERE version=? LIMIT 1", (version,)).fetchone():
+                return
+            db.executemany(
+                "INSERT OR IGNORE INTO catalogue VALUES (?,?,?,?,?,?)",
+                ((version, movie.id, movie.title, movie.title.casefold(),
+                  "|" + "|".join(movie.genres) + "|", rank)
+                 for rank, index in enumerate(order) for movie in (movies[index],)),
+            )
+
+    def browse(self, version, query, genre, page):
+        terms = query.split()
+        match = "FROM catalogue WHERE version=?" + " AND instr(search_title,?)>0" * len(terms)
+        params = (version, *terms)
+        if genre:
+            match += " AND instr(genres,?)>0"
+            params += (f"|{genre}|",)
+        with self.connect() as db:
+            total = db.execute("SELECT count(*) " + match, params).fetchone()[0]
+            rows = db.execute("SELECT movie_id " + match + " ORDER BY sort_order LIMIT 12 OFFSET ?",
+                              params + (12 * (page - 1),))
+            return total, [row[0] for row in rows]
+
+    def record_discovery(self, account_id, movie_id):
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO discovery_pick VALUES (?,?)", (account_id, movie_id))
+
+    def discovery_rewards(self):
+        with self.connect() as db:
+            return dict(db.execute(
+                "SELECT d.movie_id, (SUM(r.stars >= 4) + 1.0) / (COUNT(*) + 2.0) "
+                "FROM discovery_pick d JOIN rating r USING(account_id, movie_id) GROUP BY d.movie_id"
+            ).fetchall())

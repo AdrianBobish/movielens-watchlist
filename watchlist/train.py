@@ -5,12 +5,15 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
+from time import perf_counter
 
 import numpy as np
 
 from .logistic import fit, predict
 from .recommender import Catalog, FEATURES, Recommender
+from .registry import activate
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED = 42
@@ -62,7 +65,7 @@ def build_snapshot(catalog, rating_rows, reference):
     popularity = np.argsort(-popularity_score, kind="stable")
     ranking_score = cluster_means + 0.14 * np.log1p(pair_count) + 0.04 * np.log1p(counts)
     cluster_order = np.argsort(-ranking_score, axis=1, kind="stable")
-    return dict(centers=centers, counts=counts, means=means, cluster_means=cluster_means,
+    return dict(embeddings=catalog.vectors, centers=centers, counts=counts, means=means, cluster_means=cluster_means,
                 popularity=popularity, cluster_order=cluster_order)
 
 
@@ -118,6 +121,7 @@ def evaluate(recommender, earlier, targets, reference, groups):
     candidate_recalls = []
     tail = []
     cold_users = 0
+    response_ms = []
     for user, rows in targets.items():
         relevant = {movie for movie, rating, _ in rows if rating >= 4}
         if not relevant:
@@ -133,7 +137,9 @@ def evaluate(recommender, earlier, targets, reference, groups):
             profile = recommender.catalog.profile(history, reference)
             candidates, _ = recommender.candidate_pool(profile, seen)
             candidate_recalls.append(len(relevant.intersection(candidates)) / len(relevant))
+        start = perf_counter()
         picks, _ = recommender.rank(history, [], reference)
+        response_ms.append((perf_counter() - start) * 1000)
         ids = [pick.index for pick in picks]
         recommended.update(ids)
         tail.extend(i not in recommender.head for i in ids)
@@ -151,10 +157,60 @@ def evaluate(recommender, earlier, targets, reference, groups):
         "popularity_top3": aggregate(popularity_baseline), "cold_users": cold_users,
         "active_candidate_recall_at_200": float(np.mean(candidate_recalls)),
         "catalog_coverage_count": len(recommended), "tail_slot_fraction": float(np.mean(tail)),
+        "rank_latency_p95_ms": float(np.percentile(response_ms, 95)),
     }
 
 
-def publish(data, registry):
+def read_feedback(database, catalog):
+    if not database.is_file():
+        raise ValueError(f"No Watchlist database at {database}")
+    with sqlite3.connect(database) as db:
+        rows = db.execute(
+            "SELECT -account_id,movie_id,stars,timestamp FROM rating ORDER BY timestamp,account_id,movie_id"
+        )
+        return np.array([(user, catalog.index[movie], stars, timestamp)
+                         for user, movie, stars, timestamp in rows if movie in catalog.index],
+                        dtype=np.int64).reshape(-1, 4)
+
+
+def fit_with_feedback(catalog, reference_rows, fit_rows, local, anchor_end):
+    if len(local) < 30:
+        raise ValueError("Feedback training needs at least 30 current app ratings.")
+    cutoffs = local[[len(local) * 6 // 10, len(local) * 8 // 10], 3]
+    local_reference = local[local[:, 3] < cutoffs[0]]
+    local_fit = local[(local[:, 3] >= cutoffs[0]) & (local[:, 3] < cutoffs[1])]
+    local_test = local[local[:, 3] >= cutoffs[1]]
+    if any(len(window) == 0 for window in (local_reference, local_fit, local_test)):
+        raise ValueError("Feedback needs distinct timestamps across the reference, fit, and test windows.")
+
+    combined = np.concatenate((reference_rows, local_reference))
+    snapshot = build_snapshot(catalog, combined, anchor_end)
+    engine = Recommender(catalog, snapshot, {"version": "feedback"})
+    x, y = feature_rows(engine, histories(fit_rows), histories(reference_rows), anchor_end)
+    local_x, local_y = feature_rows(engine, histories(local_fit), histories(local_reference), int(cutoffs[0]))
+    parameters = fit(np.concatenate((x, local_x)), np.concatenate((y, local_y)))
+    actual_x, actual_y = feature_rows(engine, histories(local_test),
+                                     histories(np.concatenate((local_reference, local_fit))), int(cutoffs[1]))
+    predicted = predict(parameters, actual_x) >= 0.5
+    return snapshot, parameters, {
+        "fit_rows": len(local_fit), "test_rows": len(actual_y),
+        "accuracy": float((actual_y == predicted).mean()),
+        "majority_accuracy": float(max(actual_y.mean(), 1 - actual_y.mean())),
+    }
+
+
+def quality_checks(result):
+    model = result["classification"]
+    scores = result["top3"]
+    return {
+        "accuracy": model["accuracy"] > model["majority_accuracy"],
+        "rank_latency": result["rank_latency_p95_ms"] <= 50.0,
+        "fairness": all(group in scores and scores[group]["users"] >= 20 for group in ("F", "M"))
+                    and abs(scores["F"]["hit_at_3"] - scores["M"]["hit_at_3"]) <= 0.10,
+    }
+
+
+def publish(data, registry, feedback_db=None, stage_only=False):
     catalog = Catalog.read(data / "movies.dat")
     ratings = load_ratings(data / "ratings.dat", catalog)
     by_time = np.sort(ratings[:, 3])
@@ -167,16 +223,38 @@ def publish(data, registry):
     recommender = Recommender(catalog, snapshot, {"version": "training"})
     x, y = feature_rows(recommender, histories(fit_rows), anchor_users, anchor_end)
     model = {"schema": 1, "dataset": "MovieLens 1M", "features": list(FEATURES), "parameters": fit(x, y)}
-    hasher = hashlib.sha256(json.dumps(model, sort_keys=True).encode())
+    recommender.model = model
+    earlier, targets = histories(ratings[~test]), histories(ratings[test])
+    groups = load_groups(data / "users.dat")
+    result = evaluate(recommender, earlier, targets, test_start, groups)
+    hasher = hashlib.sha256(b"snapshot-v2")
+    if feedback_db is not None:
+        local = read_feedback(feedback_db, catalog)
+        snapshot, model["parameters"], feedback = fit_with_feedback(
+            catalog, ratings[early], fit_rows, local, anchor_end,
+        )
+        historical_reference = result["top3"]["all"]["ndcg_at_3"]
+        candidate = Recommender(catalog, snapshot, dict(model, version="feedback"))
+        result = evaluate(candidate, earlier, targets, test_start, groups)
+        result["feedback"] = feedback
+        result["historical_reference_ndcg_at_3"] = historical_reference
+        result["historical_metrics_kind"] = "Compatibility replay for the feedback candidate"
+        hasher.update(local.tobytes())
+        stage_only = True
+    checks = quality_checks(result)
+    if feedback_db is not None:
+        checks["feedback_classification"] = feedback["accuracy"] >= feedback["majority_accuracy"]
+        checks["historical_regression"] = result["top3"]["all"]["ndcg_at_3"] >= historical_reference - 0.02
+    hasher.update(json.dumps(model, sort_keys=True).encode())
     for filename in ("movies.dat", "ratings.dat"):
         hasher.update((data / filename).read_bytes())
     model["version"] = hasher.hexdigest()[:12]
-    recommender.model = model
-    result = evaluate(recommender, histories(ratings[~test]), histories(ratings[test]),
-                      test_start, load_groups(data / "users.dat"))
     result.update(model_version=model["version"], movies=len(catalog.movies),
                   anchor_n=int(early.sum()), fit_n=len(fit_rows), test_n=int(test.sum()),
-                  anchor_end=anchor_end, test_start=test_start)
+                  anchor_end=anchor_end, test_start=test_start, quality_checks=checks,
+                  promoted=not stage_only and all(checks.values()))
+    if feedback_db is not None:
+        result["promotion_note"] = "Local feedback candidate staged for review."
 
     registry.mkdir(parents=True, exist_ok=True)
     release = registry / model["version"]
@@ -188,10 +266,13 @@ def publish(data, registry):
         np.savez_compressed(pending / "snapshot.npz", **snapshot)
         shutil.copyfile(data / "movies.dat", pending / "movies.dat")
         if not release.exists():
-            pending.rename(release)
-        pointer = Path(temporary) / "active"
-        pointer.write_text(model["version"] + "\n", encoding="utf-8")
-        pointer.replace(registry / "active")
+            try:
+                pending.rename(release)
+            except OSError:
+                if not release.is_dir():
+                    raise
+    if result["promoted"]:
+        activate(registry, model["version"])
     return result
 
 
@@ -199,8 +280,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=ROOT / "data" / "ml-1m")
     parser.add_argument("--registry", type=Path, default=ROOT / "runtime" / "registry")
+    parser.add_argument("--feedback-db", type=Path, help="SQLite database for an opt-in staged feedback run.")
+    parser.add_argument("--stage-only", action="store_true", help="Write a candidate without promoting it.")
     args = parser.parse_args()
-    print(json.dumps(publish(args.data, args.registry), indent=2))
+    print(json.dumps(publish(args.data, args.registry, args.feedback_db, args.stage_only), indent=2))
 
 
 if __name__ == "__main__":
